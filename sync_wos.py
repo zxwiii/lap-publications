@@ -30,6 +30,7 @@ import re
 import json
 import time
 import ssl
+import concurrent.futures
 import urllib.request
 import urllib.parse
 from datetime import datetime
@@ -62,7 +63,7 @@ if not API_KEYS:
 API_KEY = API_KEYS[0]
 RESEARCHER_ID = "J-8774-2017"
 BASE_URL = "https://api.clarivate.com/apis/wos-starter/v1/documents"
-IMG_PREFIX = "https://32031610.s21i.faiusr.com/"
+IMG_PREFIX = "https://img.zxw.ac.cn/"
 
 # Core Files
 MASTER_EXCEL_FILE = os.path.join(BASE_DIR, "朱兴旺文章_完整整合版.xlsx")
@@ -236,15 +237,29 @@ def is_first_author(authors_str):
     first_auth = authors_str.split(';')[0].strip()
     return bool(re.search(r'^(Zhu,\s*Xingwang|Zhu,\s*X\.|朱兴旺)', first_auth, re.I))
 
+def is_legacy_fanke_img(url):
+    if not url:
+        return False
+    u = str(url).strip()
+    return ('faiusr.com' in u.lower()) or bool(re.match(r'^\d+/ABUIAB', u, re.I))
+
+
 def sync_images_from_excel_to_json():
     """
     Reads DOI + 图片链接 from 朱兴旺文章_完整整合版.xlsx and updates doi_image_map.json.
+    Automatically purges legacy Fanke image links and preserves valid img.zxw.ac.cn links.
     """
     image_map = {}
+    purged = 0
     if os.path.exists(IMAGE_MAP_FILE):
         try:
             with open(IMAGE_MAP_FILE, 'r', encoding='utf-8') as f:
-                image_map = json.load(f)
+                raw_map = json.load(f)
+            for k, v in raw_map.items():
+                if is_legacy_fanke_img(v):
+                    purged += 1
+                elif v:
+                    image_map[clean_doi(k)] = str(v).strip()
         except Exception:
             pass
     if os.path.exists(MASTER_EXCEL_FILE):
@@ -268,13 +283,66 @@ def sync_images_from_excel_to_json():
                     continue
                 doi = clean_doi(row[col_doi]) if col_doi < len(row) else ""
                 img = str(row[col_img]).strip() if col_img < len(row) and row[col_img] else ""
-                if doi and img:
-                    image_map[doi] = img
+                if not doi or not img or is_legacy_fanke_img(img):
+                    continue
+                existing = image_map.get(doi, '')
+                if existing.startswith(IMG_PREFIX) and not img.startswith(IMG_PREFIX):
+                    continue
+                image_map[doi] = img
             with open(IMAGE_MAP_FILE, 'w', encoding='utf-8') as f:
                 json.dump(image_map, f, ensure_ascii=False, indent=2)
-            print(f"[Image Sync] Synced {len(image_map)} image links into {os.path.basename(IMAGE_MAP_FILE)} (from {os.path.basename(MASTER_EXCEL_FILE)})")
+            print(f"[Image Sync] Synced {len(image_map)} image links into {os.path.basename(IMAGE_MAP_FILE)} (purged {purged} legacy Fanke links)")
         except Exception as e:
             print(f"[Warning] Failed to sync images from Excel: {e}")
+    return image_map
+
+
+def auto_probe_r2_images(dois, image_map):
+    """
+    For DOIs without a valid image link (or pointing to legacy Fanke URLs),
+    probe https://img.zxw.ac.cn/{doi_safe}{ext} via HEAD requests and update doi_image_map.json.
+    """
+    targets = []
+    for d in dois:
+        if not d:
+            continue
+        cur = image_map.get(d, '')
+        if not cur or is_legacy_fanke_img(cur):
+            targets.append(d)
+
+    if not targets:
+        return image_map
+
+    print(f"[R2 Probe] Checking {len(targets)} DOIs without images on {IMG_PREFIX}...")
+    ctx = ssl.create_default_context()
+
+    def probe_one(doi):
+        safe_base = doi.replace('/', '_')
+        for ext in ('.jpg', '.png', '.jpeg', '.webp'):
+            probe_url = f"{IMG_PREFIX}{safe_base}{ext}"
+            req = urllib.request.Request(probe_url, method='HEAD', headers={'User-Agent': 'LAPLabImageProber/1.0'})
+            try:
+                with urllib.request.urlopen(req, context=ctx, timeout=6) as resp:
+                    if resp.status == 200:
+                        return doi, probe_url
+            except Exception:
+                continue
+        return doi, None
+
+    matched = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
+        for doi, found_url in executor.map(probe_one, targets):
+            if found_url:
+                image_map[doi] = found_url
+                matched += 1
+                print(f"  + Matched R2 TOC: {doi} -> {found_url}")
+
+    if matched > 0:
+        with open(IMAGE_MAP_FILE, 'w', encoding='utf-8') as f:
+            json.dump(image_map, f, ensure_ascii=False, indent=2)
+        print(f"[R2 Probe] Auto-matched {matched} new TOC images and updated {os.path.basename(IMAGE_MAP_FILE)}.")
+    else:
+        print("[R2 Probe] No additional R2 TOC images found.")
     return image_map
 
 def load_selected_dois():
@@ -440,6 +508,11 @@ def run_sync():
     if not hits:
         print("[Error] No publications retrieved from WoS API. Retaining existing publications_data.js to avoid disruption.")
         return
+
+    # 6.5 Auto-probe R2 for any DOI without a valid image link (or legacy Fanke link)
+    all_dois = [clean_doi(h.get('identifiers', {}).get('doi', '')) for h in hits]
+    image_map = auto_probe_r2_images(all_dois, image_map)
+
     articles = []
     new_crossref_fetched = 0
     for h in hits:
@@ -507,10 +580,8 @@ def run_sync():
 
         # Image link lookup directly from doi_image_map.json
         img = image_map.get(doi, '')
-        if img.startswith(IMG_PREFIX):
-            img = img[len(IMG_PREFIX):]
-        elif img.startswith("//32031610.s21i.faiusr.com/"):
-            img = img[len("//32031610.s21i.faiusr.com/"):]
+        if is_legacy_fanke_img(img):
+            img = ''
 
         # High Impact Journal detection
         short_journal, _ = get_journal_info(journal)
